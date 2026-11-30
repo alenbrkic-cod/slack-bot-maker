@@ -143,7 +143,7 @@ function useRuntime(appId) {
 
 // Checks one token with Slack. Answers { state: 'ok' | 'missing' | 'asking' |
 // 'refused' | 'error', detail }. A borrow the vault refuses asks nobody.
-async function checkToken(token, appId, which) {
+export async function checkToken(token, appId, which) {
   try {
     if (which === 'bot') {
       const who = await slackCall(token, botKeyName(appId), 'auth.test', {})
@@ -159,7 +159,7 @@ async function checkToken(token, appId, which) {
 }
 
 // foldable: done and nothing in it needs you, so it shows only its title row.
-function Step({ n, title, done, now, warn, foldable, children }) {
+export function Step({ n, title, done, now, warn, foldable, children }) {
   const [open, setOpen] = useState(false)
   const folded = foldable && !open
   const cls = done ? 'done' : warn ? 'warn' : now ? 'now' : 'later'

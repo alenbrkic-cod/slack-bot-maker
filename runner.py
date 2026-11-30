@@ -10,11 +10,17 @@ expires; replies still owed are saved and finished by the next run. Slack
 tokens stay in the owner's key vault (two keys per bot): every Slack call is
 a vault borrow, and the WebSocket address Slack returns needs no token.
 
+It also posts for every scheduled poster (``kind: "poster"`` in bots.json)
+when its moment comes, or when the owner presses Post now. A poster needs
+only its bot token, so it holds no connection: each tick checks whether one
+is due, and a run with only posters ends as soon as their posts are done.
+
 Files in the app's storage, each with one writer:
   bots.json              the window: every bot, and ``run: true`` on running ones
   access-<APP>.json      the window: {"allowed": [...], "blocked": [...]}
   requests-<APP>.json    this job: people who asked to use that bot
   status-<APP>.json      this job: connection state, version, recent activity
+  poster-<APP>.json      this job: a poster's last post and its results
 """
 from __future__ import annotations
 
@@ -27,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,6 +56,8 @@ CHECK_FAILED = "Möbius can't check access right now. Please try again shortly."
 READ_FAILURES_BEFORE_GIVING_UP = 15     # about a minute of refused reads
 ACTIVITY_KEEP = 30
 SEEN_KEEP = 500
+POSTER_AGENT_SECONDS = 20 * 60  # longest Möbius may take to write a post
+POSTER_KEEP = 10
 
 
 def bot_key(app_id: str) -> str:
@@ -643,11 +652,173 @@ async def run_bot(bot: Bot, deadline: float, connect=None) -> None:
       decisions.cancel()
 
 
+# Scheduled posters --------------------------------------------------------------
+
+class PostProblem(Exception):
+  """A post that couldn't go out, in words for the owner."""
+
+
+class Poster:
+  """One scheduled poster: works out when it is due and posts to every place
+  the owner picked. What it already handled is kept in the job's state
+  folder and marked before posting, so a crash never posts twice."""
+
+  def __init__(self, api: Mobius, state_dir: Path, slack_app: str, origin: str = ""):
+    self.api = api
+    self.slack_app = slack_app
+    self.key = bot_key(slack_app)
+    self.path = state_dir / f"poster-{slack_app}.json"
+    self.status_file = f"poster-{slack_app}.json"
+    self.origin = origin.rstrip("/")
+    self.task: asyncio.Task | None = None
+
+  def load(self) -> dict:
+    try:
+      data = json.loads(self.path.read_text())
+      return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+      return {}
+
+  def save(self, data: dict) -> None:
+    tmp = self.path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    os.replace(tmp, self.path)
+
+  def busy(self) -> bool:
+    return self.task is not None and not self.task.done()
+
+  def tick(self, entry: dict, now: float | None = None) -> None:
+    """Start a post if one is owed and none is under way."""
+    if self.busy():
+      return
+    poster = entry.get("poster") or {}
+    done = self.load()
+    due = core.poster_due(poster, time.time() if now is None else now, done)
+    if not due:
+      return
+    reason, stamp = due
+    if reason == "now":
+      done["now_ms"] = int(stamp)
+    else:
+      done["slot"] = stamp
+    self.save(done)
+    name = ((entry.get("manifest") or {}).get("display_information") or {}).get("name") or self.slack_app
+    self.task = asyncio.create_task(self.post(poster, reason, stamp, name))
+
+  async def slack(self, method: str, params: dict, *, as_json: bool = False) -> dict:
+    return await asyncio.to_thread(self.api.slack, method, params, key=self.key, as_json=as_json)
+
+  async def post(self, poster: dict, reason: str, stamp: float, name: str) -> dict:
+    record: dict = {"reason": reason, "results": []}
+    targets = [t for t in poster.get("targets") or [] if isinstance(t, dict) and t.get("id")]
+    try:
+      if poster.get("mode") == "agent":
+        text = await self.write_with_agent(poster, name, targets, record)
+      else:
+        text = str(poster.get("text") or "").strip()
+      if not text:
+        raise PostProblem("There was nothing to post.")
+      for target in targets:
+        record["results"].append(await self.send(target, text))
+    except PostProblem as exc:
+      record["error"] = str(exc)
+    except VaultDenied:
+      record["error"] = "Its bot token isn't added or allowed. Install it in Slack again from its page."
+    except Exception as exc:  # noqa: BLE001 - recorded for the owner, never fatal
+      record["error"] = f"Something went wrong: {type(exc).__name__}: {str(exc)[:200]}"
+    record["at"] = int(time.time())
+    await asyncio.to_thread(self.publish, record)
+    failed = [r for r in record["results"] if not r.get("ok")]
+    if record.get("error") or failed:
+      body = record.get("error") or "Didn't reach " + ", ".join(
+        f"{r['name']} ({r['detail']})" for r in failed) + "."
+      await asyncio.to_thread(self.api.request, "POST", "/api/notifications/send", {
+        "title": f"{name} didn't post" if record.get("error") else f"{name} posted only partly",
+        "body": body[:900],
+        "source_type": "app", "source_id": str(self.api.app_id),
+        "target": f"/shell/?app={self.api.app_id}",
+        "tag": f"slack-poster.{self.slack_app}",
+      })
+    return record
+
+  async def send(self, target: dict, text: str) -> dict:
+    label = core.target_label(target)
+    channel = str(target["id"])
+    try:
+      if target.get("type") == "person":
+        channel = (await self.slack("conversations.open", {"users": channel}))["channel"]["id"]
+      for part in core.split_markdown(text):
+        await self.slack("chat.postMessage", {
+          "channel": channel, "text": core.fallback_text(part),
+          "blocks": [{"type": "markdown", "text": part}], "unfurl_links": False,
+        }, as_json=True)
+    except SlackError as exc:
+      return {"id": target["id"], "name": label, "ok": False, "detail": core.post_problem(str(exc))}
+    except (KeyError, TypeError):
+      return {"id": target["id"], "name": label, "ok": False, "detail": "Slack answered unexpectedly"}
+    return {"id": target["id"], "name": label, "ok": True}
+
+  async def write_with_agent(self, poster: dict, name: str, targets: list, record: dict) -> str:
+    """Ask Möbius for this post in a new chat and wait for its answer."""
+    when = datetime.now(core._zone(poster.get("tz"))).strftime("%A %-d %B %Y, %H:%M")
+    since = int(time.time() * 1000) - 1000
+    started = await asyncio.to_thread(self.api.json, "POST", "/api/app-chats/start", {
+      "scope": f"poster:{self.slack_app}:{since}",
+      "scope_label": f"{name} · scheduled post",
+      "title": f"{name}: scheduled post"[:80],
+      "system_prompt": core.poster_system_prompt(name),
+      "owner_visible": True,
+      "content": core.poster_request(str(poster.get("prompt") or ""), targets, when),
+      "cid": str(uuid.uuid4()),
+    })
+    chat_id = started.get("chat_id")
+    if not chat_id:
+      raise PostProblem("Möbius couldn't start writing the post.")
+    record["chat_id"] = chat_id
+    began = last_busy = time.time()
+    while time.time() - began < POSTER_AGENT_SECONDS:
+      await asyncio.sleep(POLL_SECONDS)
+      try:
+        chat = await asyncio.to_thread(self.api.read_chat, chat_id)
+      except Exception:  # noqa: BLE001 - transient; the deadline bounds it
+        continue
+      if not core.chat_is_idle(chat):
+        last_busy = time.time()
+        continue
+      if chat.get("pending_question_id"):
+        raise PostProblem("Möbius asked you a question instead of writing the post. Answer it in Möbius, or make the instructions clearer.")
+      reply = core.finished_reply(chat, since, set())
+      if reply is None:
+        if time.time() - last_busy > NO_ANSWER_SECONDS:
+          raise PostProblem("Möbius finished without writing the post.")
+        continue
+      if reply.asks_owner:
+        raise PostProblem("Möbius asked you a question instead of writing the post. Answer it in Möbius, or make the instructions clearer.")
+      text = reply.text.strip()
+      if text.upper().startswith(core.POSTER_SKIP):
+        raise PostProblem(f"Möbius skipped it: {text[len(core.POSTER_SKIP):].strip() or 'no reason given'}")
+      return text
+    raise PostProblem("Möbius took too long to write the post.")
+
+  def publish(self, record: dict) -> None:
+    done = self.load()
+    done["history"] = ([record] + list(done.get("history") or []))[:POSTER_KEEP]
+    self.save(done)
+    status = {
+      "updated_at": int(time.time()), "version": VERSION, "origin": self.origin,
+      "last": record, "history": done["history"], "handled_now": int(done.get("now_ms") or 0),
+    }
+    try:
+      self.api.request("PUT", f"/api/storage/apps/{self.api.app_id}/{self.status_file}", status)
+    except Exception:  # noqa: BLE001 - the window is informational
+      pass
+
+
 def wanted_bots(bots) -> dict[str, str]:
   """Slack app id -> bot name for every bot the owner switched on."""
   wanted = {}
   for entry in bots if isinstance(bots, list) else []:
-    if not isinstance(entry, dict) or not entry.get("run"):
+    if not isinstance(entry, dict) or not entry.get("run") or entry.get("kind") == "poster":
       continue
     slack_app = str(entry.get("appId") or "")
     if not slack_app.isalnum():
@@ -667,6 +838,7 @@ class Supervisor:
     self.deadline = deadline
     self.connect = connect
     self.running: dict[str, tuple[Bot, asyncio.Task]] = {}
+    self.posters: dict[str, Poster] = {}
 
   def start(self, slack_app: str, name: str) -> None:
     state = State(self.state_dir / f"bot-{slack_app}.json")
@@ -690,6 +862,7 @@ class Supervisor:
     bots = await asyncio.to_thread(self.api.storage, BOTS_FILE)
     if bots is None:
       return
+    self.tick_posters(bots)
     wanted = wanted_bots(bots)
     for slack_app in list(self.running):
       if slack_app not in wanted:
@@ -704,18 +877,42 @@ class Supervisor:
       else:
         self.start(slack_app, name)
 
+  def tick_posters(self, bots) -> None:
+    for entry in bots if isinstance(bots, list) else []:
+      if not isinstance(entry, dict) or entry.get("kind") != "poster":
+        continue
+      slack_app = str(entry.get("appId") or "")
+      if not slack_app.isalnum():
+        continue
+      poster = self.posters.get(slack_app)
+      if poster is None:
+        poster = self.posters[slack_app] = Poster(self.api, self.state_dir, slack_app, self.origin)
+      try:
+        poster.tick(entry)
+      except Exception:  # noqa: BLE001 - one bad poster never stops the others
+        pass
+
+  def posting(self) -> bool:
+    return any(p.busy() for p in self.posters.values())
+
+  async def finish_posts(self) -> None:
+    tasks = [p.task for p in self.posters.values() if p.busy()]
+    if tasks:
+      await asyncio.wait(tasks, timeout=POSTER_AGENT_SECONDS + 60)
+
   async def run(self) -> int:
     await self.sync()
-    if not self.running:
+    if not self.running and not self.posting():
       return 0  # nothing to run; the next minute's tick looks again
     while time.time() < self.deadline:
       await asyncio.sleep(min(BOTS_POLL_SECONDS, max(0.01, self.deadline - time.time())))
       await self.sync()
-      if not self.running:
+      if not self.running and not self.posting():
         return 0
     for slack_app in list(self.running):
       await self.stop(slack_app, state="restarting",
                       detail="Reconnecting with a fresh run; replies in progress continue.")
+    await self.finish_posts()
     return 0
 
 

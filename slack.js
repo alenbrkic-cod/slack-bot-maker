@@ -242,9 +242,128 @@ export function designFromManifest(manifest) {
 export function designProblems(design) {
   const problems = []
   const name = design.name.trim()
-  if (!name) problems.push('Give the bot a name.')
+  if (!name) problems.push('Give it a name.')
   else if (name.length > 35) problems.push('Slack allows names up to 35 characters.')
   return problems
+}
+
+// --- scheduled posters ------------------------------------------------------
+// A poster is a Slack app that only posts: no events, no Socket Mode, so it
+// needs just its bot token. chat:write.public lets it post in public channels
+// without being invited; the read scopes fill the channel and people picker;
+// im:write opens the direct message it posts to a person in.
+export const POSTER_SCOPES = ['chat:write', 'chat:write.public', 'channels:read', 'groups:read', 'users:read', 'im:write']
+
+export const WEEKDAYS = [1, 2, 3, 4, 5]
+// The shortest and longest repeat; under 5 minutes would flood a channel.
+export const INTERVAL_LIMITS = { minutes: [5, 720], hours: [1, 24] }
+export const EVERY_DAY = [1, 2, 3, 4, 5, 6, 7]
+
+// Switching the unit keeps the same length of time (1 hour -> 60 minutes),
+// held inside the new unit's limits, so a valid repeat never turns invalid.
+export function convertInterval(every, from, to) {
+  if (from === to) return { unit: to, every }
+  const minutes = Number(every) * (from === 'hours' ? 60 : 1)
+  const [lo, hi] = INTERVAL_LIMITS[to]
+  const value = to === 'hours' ? Math.round(minutes / 60) : minutes
+  return { unit: to, every: Number.isFinite(value) && value > 0 ? Math.min(hi, Math.max(lo, value)) : lo }
+}
+
+export function emptyPoster() {
+  return {
+    enabled: true,
+    mode: 'agent', // 'agent': Möbius writes it each time (the default) | 'text': the message as written
+    text: '',
+    prompt: '',
+    repeat: 'days', // 'days': once at `time` on each chosen day | 'interval': every `every` `unit`
+    days: [...WEEKDAYS], // ISO weekdays, 1 = Monday
+    time: '09:00',
+    every: 1,
+    unit: 'hours', // 'minutes' | 'hours'
+    window: { on: false, from: '09:00', to: '17:00' }, // an interval posts only between these, when on
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    targets: [], // [{ id, name, type: 'channel' | 'person', private? }]
+  }
+}
+
+export function posterManifest(design, base = null) {
+  const name = design.name.trim()
+  const m = base ? JSON.parse(JSON.stringify(base)) : {}
+  m.display_information = { ...(m.display_information || {}), name, background_color: design.color }
+  const features = { ...(m.features || {}) }
+  // Its Messages tab is where the posts it sends to a person appear; nobody
+  // can write back, because nothing would hear it.
+  features.app_home = {
+    home_tab_enabled: false, ...(features.app_home || {}),
+    messages_tab_enabled: true, messages_tab_read_only_enabled: true,
+  }
+  features.bot_user = { always_online: false, ...(features.bot_user || {}), display_name: name }
+  m.features = features
+  const oauth = { ...(m.oauth_config || {}) }
+  oauth.scopes = { ...(oauth.scopes || {}), bot: unique([...POSTER_SCOPES, ...(oauth.scopes?.bot || [])]) }
+  m.oauth_config = oauth
+  m.settings = base
+    ? { ...(m.settings || {}) }
+    : { org_deploy_enabled: false, socket_mode_enabled: false, token_rotation_enabled: false }
+  return m
+}
+
+export function posterProblems(design) {
+  const problems = designProblems(design)
+  const p = design.poster || {}
+  if (p.mode === 'agent' ? !p.prompt?.trim() : !p.text?.trim()) {
+    problems.push(p.mode === 'agent' ? 'Tell Möbius what to write.' : 'Write the message it posts.')
+  }
+  if (!p.days?.length) problems.push('Pick at least one day.')
+  const hhmm = (t) => /^\d{2}:\d{2}$/.test(t || '')
+  if (p.repeat === 'interval') {
+    const [lo, hi] = INTERVAL_LIMITS[p.unit] || INTERVAL_LIMITS.hours
+    const unit = p.unit === 'minutes' ? 'minutes' : 'hours'
+    if (!Number.isInteger(p.every)) problems.push(`Say how often it repeats: ${lo} to ${hi} ${unit}.`)
+    else if (p.every < lo) problems.push(`Repeat every: the shortest is ${lo} ${unit}, so it can’t flood a channel.`)
+    else if (p.every > hi) problems.push(`Repeat every: the longest is ${hi} ${unit}${unit === 'minutes' ? ', or switch to hours' : ''}.`)
+    if (p.window?.on && !(hhmm(p.window.from) && hhmm(p.window.to) && p.window.to > p.window.from)) problems.push('Pick hours where the end comes after the start.')
+  } else if (!hhmm(p.time)) problems.push('Pick a time.')
+  return problems
+}
+
+export const posterKeyRequest = (appId, name) => ({
+  key: botKeyName(appId),
+  reason: `Lets ${name || appId} post your scheduled messages in Slack and list the channels and people you can send them to. Paste its Bot User OAuth Token (xoxb-…).`,
+  sites: [{ host: 'slack.com', methods: ['POST'], paths: ['/api/*'] }],
+})
+
+async function pages(token, appId, method, params, field) {
+  const out = []
+  let cursor = ''
+  do {
+    const body = await slackCall(token, botKeyName(appId), method, { ...params, limit: '1000', ...(cursor ? { cursor } : {}) })
+    out.push(...(body[field] || []))
+    cursor = body.response_metadata?.next_cursor || ''
+  } while (cursor && out.length < 10000)
+  return out
+}
+
+// What the poster may post to: public channels, private channels it was
+// invited to, and the people in the workspace (no bots, no deactivated).
+export async function listDestinations(token, appId) {
+  const [channels, users] = await Promise.all([
+    pages(token, appId, 'conversations.list', { types: 'public_channel,private_channel', exclude_archived: 'true' }, 'channels'),
+    pages(token, appId, 'users.list', {}, 'members'),
+  ])
+  return {
+    channels: channels
+      .map((c) => ({ id: c.id, name: c.name, type: 'channel', private: !!c.is_private }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+    people: users
+      .filter((u) => !u.deleted && !u.is_bot && u.id !== 'USLACKBOT')
+      .map((u) => ({
+        id: u.id, type: 'person',
+        name: u.real_name || u.profile?.real_name || u.profile?.display_name || u.name,
+        handle: u.profile?.display_name || u.name || '',
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  }
 }
 
 export const slackLinks = (appId) => ({
@@ -391,4 +510,86 @@ export async function workspaceOwner(token, workspaceKey, appId) {
 export async function whichWorkspace(token, key) {
   const body = await slackCall(token, key, 'auth.test', {})
   return { name: body.team || '', teamId: body.team_id || '', url: body.url || '' }
+}
+
+// --- testing a poster's Möbius instructions ---------------------------------
+// The same rules the runner gives Möbius for a real post (runner_core.py
+// poster_system_prompt / poster_request): keep the two in step.
+export const POSTER_SKIP = 'SKIP:'
+const posterSystemPrompt = (name) =>
+  `You write the message that the Slack app "${name}" posts automatically on a schedule ` +
+  'for the Möbius owner. Do any research the instructions need, then end your turn with only ' +
+  'the message itself, in Markdown: no preamble, no notes to the owner, no sign-off unless asked. ' +
+  'Your final text is posted to Slack exactly as written, and nobody in Slack can reply to you. ' +
+  `If the message can't or shouldn't be written this time, answer with "${POSTER_SKIP}" ` +
+  'followed by the reason, and nothing is posted.'
+
+const TEST_SECONDS = 10 * 60
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// Reads one of this app's own chats through a short-lived pass for it.
+async function readOwnChat(token, chatId, instance) {
+  const json = async (res) => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json() }
+  const grant = await json(await fetch(`/api/app-chats/${chatId}/embed-capability`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ instance_id: instance }),
+  }))
+  const session = await json(await fetch('/api/app-chat-embeds/session', {
+    method: 'POST', headers: { Authorization: `Bearer ${grant.capability}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ instance_id: instance }),
+  }))
+  return json(await fetch(`/api/chats/${chatId}?limit=6`, {
+    headers: { Authorization: `Bearer ${session.token}`, 'X-Mobius-Embed-Instance': instance },
+  }))
+}
+
+// The answer after the agent's last tool step, as the runner reads it.
+function finishedText(chat, sinceMs) {
+  const m = [...(chat.messages || [])].reverse().find((x) => x.role === 'assistant')
+  if (!m || Number(m.ts || 0) < sinceMs) return null
+  const blocks = m.blocks || []
+  const asks = blocks.some((b) => b.type === 'question')
+  let lastTool = -1
+  blocks.forEach((b, i) => { if (b.type === 'tool') lastTool = i })
+  const text = blocks.slice(lastTool + 1).filter((b) => b.type === 'text')
+    .map((b) => (b.content || '').trim()).filter(Boolean).join('\n\n') || (m.content || '').trim()
+  return { text, asks }
+}
+
+// Asks Möbius to write one post from these instructions, exactly as a
+// scheduled run would, and answers { text } or { skipped }. Nothing goes to
+// Slack. `onChat` gets the chat id as soon as Möbius starts, so the screen
+// can link to it; `signal` cancels the wait.
+export async function testPosterPrompt({ token, name, prompt, tz, onChat, signal }) {
+  const appName = name.trim() || 'this poster'
+  let when
+  try {
+    when = new Intl.DateTimeFormat('en-GB', { timeZone: tz || 'UTC', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date())
+  } catch { when = new Date().toUTCString() }
+  const since = Date.now() - 1000
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  const { chatId } = await window.mobius.chat.start({
+    scope: `poster-test:${id}`,
+    scopeLabel: `${appName} · test post`,
+    title: `${appName}: test post`.slice(0, 80),
+    systemPrompt: posterSystemPrompt(appName),
+    draft: `Write the post for ${when}. It goes to Slack.\n\nThe owner's instructions:\n\n${prompt.trim()}`,
+  })
+  onChat?.(chatId)
+  const instance = `slack-bot-maker-test-${chatId}`
+  const began = Date.now()
+  while (Date.now() - began < TEST_SECONDS * 1000) {
+    await sleep(3000)
+    if (signal?.aborted) throw new Error('Stopped.')
+    let chat
+    try { chat = await readOwnChat(token, chatId, instance) } catch { continue }
+    if (chat.running || chat.pending_messages?.length) continue
+    const reply = finishedText(chat, since)
+    if (!reply) continue
+    if (reply.asks || chat.pending_question_id) throw new Error('Möbius asked you a question instead of writing the post. Open the chat to answer it, or make the instructions clearer.')
+    if (!reply.text) throw new Error('Möbius finished without writing the post.')
+    if (reply.text.toUpperCase().startsWith(POSTER_SKIP)) return { skipped: reply.text.slice(POSTER_SKIP.length).trim() || 'no reason given' }
+    return { text: reply.text }
+  }
+  throw new Error('Möbius is still writing after 10 minutes. Open the chat to see how it’s going.')
 }

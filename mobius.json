@@ -1,8 +1,8 @@
 {
   "id": "slack-bot-maker",
   "name": "Slack Bot Maker",
-  "version": "0.8.22",
-  "description": "Design Slack bots, create them in your workspace, and run them so your Möbius agent answers in Slack.",
+  "version": "0.9.11",
+  "description": "Design Slack bots and scheduled posters, create them in your workspace, and run them so your Möbius agent answers and posts in Slack.",
   "license": "MIT",
   "entry": "index.jsx",
   "icon": "icon.png",
@@ -35,27 +35,38 @@
     "Workspaces.jsx",
     "Events.jsx",
     "BotRun.jsx",
+    "Poster.jsx",
     "runner_core.py",
     "requirements.lock"
   ],
   "store": {
-    "tagline": "Make Slack bots and run them here, so your Möbius agent answers people in Slack.",
-    "description": "Slack Bot Maker turns your Möbius agent into Slack bots.\n\nDesign a bot (name, colour and what it can do), and it is created in your Slack workspace in one step through Slack's app manifest API. Install it in Slack, paste its two tokens when Möbius asks, and press Run. From then on every @mention or direct message becomes a Möbius chat, and the agent's answer is posted back into the Slack thread.\n\nYou decide who can use each bot. Anyone new who messages it shows up as a request with Allow and Block; guests are never let in, and you are allowed on your own bots automatically. You can edit a bot's permissions and events, stop it, or delete it from Slack, all from here.\n\nWhat stays private: every Slack token lives in your Möbius key vault and is only ever sent to slack.com, so the app never sees one. The bot list, who is allowed, and the link between Slack threads and Möbius chats stay on your Möbius.\n\nYou need a Slack workspace where you can create apps, and an app configuration token from api.slack.com/apps to connect it. Bots connect over Socket Mode, so no public web address is needed.",
+    "tagline": "Make Slack bots and scheduled posters, so your Möbius agent answers and posts in Slack.",
+    "description": "Slack Bot Maker turns your Möbius agent into Slack bots and scheduled posters.\n\nDesign a bot (name, colour and what it can do), and it is created in your Slack workspace in one step through Slack's app manifest API. Install it in Slack, paste its two tokens when Möbius asks, and press Run. From then on every @mention or direct message becomes a Möbius chat, and the agent's answer is posted back into the Slack thread.\n\nA scheduled poster is a Slack app that only posts. Write the message yourself, or give instructions and your Möbius agent writes it fresh each time. Pick the days and a time, or repeat every few minutes or hours, optionally only between set hours. Then choose the channels and people it posts to. Post now and Pause are one tap away, you get a notification if a post fails, and a post is never sent twice. A poster needs just its bot token.\n\nYou decide who can use each bot. Anyone new who messages it shows up as a request with Allow and Block; guests are never let in, and you are allowed on your own bots automatically. You can edit a bot's permissions and events, stop it, or delete it from Slack, all from here.\n\nWhat stays private: every Slack token lives in your Möbius key vault and is only ever sent to slack.com, so the app never sees one. The bot list, who is allowed, and the link between Slack threads and Möbius chats stay on your Möbius.\n\nYou need a Slack workspace where you can create apps, and an app configuration token from api.slack.com/apps to connect it. Bots connect over Socket Mode, so no public web address is needed.",
     "screenshots": [
       {
-        "src": "static/store/bots.png",
-        "alt": "Slack Bot Maker's home: steps to connect a Slack workspace, then a list of three example bots, Helpdesk (Running), Release notes (Ready to run) and Standup buddy (Needs setup).",
-        "label": "Your bots"
+        "src": "static/store/apps.png",
+        "alt": "Slack Bot Maker's home, connected to Slack, listing five example apps: Monday kickoff and Metrics digest (Scheduled), Helpdesk (Running), Release notes (Ready to run) and Standup buddy (Needs setup).",
+        "label": "Your bots and posters"
+      },
+      {
+        "src": "static/store/create.png",
+        "alt": "The Create new app page with three ways to start: a Möbius agent bot, a Scheduled poster (selected), or a bot built by picking features.",
+        "label": "Start a bot or a scheduled poster"
+      },
+      {
+        "src": "static/store/poster.png",
+        "alt": "An example poster's page: every Monday at 9:00 AM to #general and #engineering, its message, a note that it last posted to 2 of 2 places, and Post now and Pause buttons.",
+        "label": "Scheduled posts, with Post now and Pause"
+      },
+      {
+        "src": "static/store/poster-schedule.png",
+        "alt": "The poster designer's schedule: Möbius writes a support summary every 2 hours on weekdays, only between 9:00 AM and 5:00 PM.",
+        "label": "Repeat every few minutes or hours"
       },
       {
         "src": "static/store/bot-page.png",
         "alt": "An example bot's page with three numbered setup steps (install in Slack, get its app-level token, run it), and a Who can use it list with one person asking for access and one allowed.",
         "label": "Set up a bot and choose who can use it"
-      },
-      {
-        "src": "static/store/designer.png",
-        "alt": "The bot designer with the name Helpdesk, a workspace picker and checkboxes for what the bot can do, such as answering mentions and direct messages.",
-        "label": "Design a bot"
       }
     ]
   }

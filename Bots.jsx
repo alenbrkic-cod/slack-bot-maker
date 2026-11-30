@@ -48,6 +48,10 @@ export function Avatar({ name, color, size = 40 }) {
 }
 
 function StatusPill({ bot }) {
+  if (bot.kind === 'poster') {
+    if (!bot.checks?.installed || !bot.poster?.targets?.length) return <span className="bm-todo">Needs setup</span>
+    return bot.poster.enabled ? <span className="bm-ready">Scheduled</span> : <span className="bm-todo">Paused</span>
+  }
   if (bot.run) return <span className="bm-ready">Running</span>
   if (bot.checks?.installed && bot.checks?.appToken) return <span className="bm-ready">Ready to run</span>
   return <span className="bm-todo">Needs setup</span>
@@ -60,7 +64,7 @@ function BotDetails({ bot, workspaceOf }) {
   const rows = [
     workspaceOf && ['Workspace', workspaceOf(bot)],
     ['App ID', <code className="bm-detail-code">{bot.appId}</code>],
-    ['Connection', socket ? 'Socket Mode' : 'Event URL (no Socket Mode)'],
+    ['Connection', bot.kind === 'poster' ? 'None needed: it only posts' : socket ? 'Socket Mode' : 'Event URL (no Socket Mode)'],
     ['Permissions', scopes.length ? (
       <>
         {scopes.length}
@@ -86,7 +90,7 @@ function BotDetails({ bot, workspaceOf }) {
 // The list is only for finding a bot: everything you can do with one lives on its page.
 export function BotList({ bots, workspaceOf, onOpen }) {
   if (!bots.length) {
-    return <p className="bm-empty">Bots you create here appear in this list.</p>
+    return <p className="bm-empty">Bots and posters you create here appear in this list.</p>
   }
   return (
     <div className="bm-bot-list">
@@ -113,7 +117,7 @@ export function BotPage({ bot, busyId, workspaceOf, onBack, onEdit, onDelete, on
   const links = slackLinks(bot.appId)
   return (
     <section className="bm-card" aria-labelledby="bm-bot-title">
-      <div className="bm-bot-back"><BackButton onClick={onBack} label="Back to your bots" /></div>
+      <div className="bm-bot-back"><BackButton onClick={onBack} label="Back to your apps" /></div>
       <div className="bm-bot-head" style={{ marginBottom: 20 }}>
         <Avatar name={design.name} color={design.color} size={44} />
         <div>

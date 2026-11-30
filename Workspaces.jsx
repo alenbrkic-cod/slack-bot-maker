@@ -249,7 +249,7 @@ export function WorkspacePicker({ workspaces, value, onChange, usedKeys = [] }) 
         {!showConnect && chosen && (
           <p id="bm-ws-note" className={`bm-ws-note${health === 'ok' || health === 'checking' ? '' : ' warn'}`}>
             {health === 'ok' && (
-              <>The bot is created in this workspace.
+              <>It’s created in this workspace.
                 {!chosen.teamId && !lookup && (
                   <>{' '}<button type="button" className="bm-link-btn" onClick={() => fetchName(chosen.key)}>Get name from Slack</button></>
                 )}

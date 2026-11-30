@@ -1,9 +1,9 @@
 import React from 'react'
-import { ArrowLeft, ArrowRight, NotebookCheck, RobotHead } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, ArrowRight, Calendar, NotebookCheck, RobotHead } from '@openai/apps-sdk-ui/components/Icon'
 import { PRESETS } from './slack.js'
 
-// The Create new bot tab's first page: two ways to start, both of which
-// open the designer.
+// The Create new app tab's first page: the ways to start, each of which
+// opens the designer.
 
 export const CREATE_CSS = `
   .bm-page-head { display: flex; align-items: center; gap: 12px; margin-bottom: 24px; flex-wrap: wrap; }
@@ -60,17 +60,20 @@ function Option({ value, checked, onChange, icon: Icon, tone, color, title, sub 
 export function ChoosePage({ choice, onChoice, onContinue }) {
   return (
     <form className="bm-card" aria-labelledby="bm-choose-title" onSubmit={(e) => { e.preventDefault(); onContinue(choice) }}>
-      <div className="bm-page-head"><h2 id="bm-choose-title">Create new bot</h2></div>
+      <div className="bm-page-head"><h2 id="bm-choose-title">Create new app</h2></div>
       <div className="bm-choices" role="radiogroup" aria-labelledby="bm-choose-title">
         <fieldset className="bm-group">
           <legend>From a template</legend>
           <Option value={MOBIUS_AGENT.id} checked={choice === MOBIUS_AGENT.id} onChange={onChoice} tone="brand"
             icon={RobotHead} color="#4A154B" title={MOBIUS_AGENT.title} sub={MOBIUS_AGENT.blurb} />
+          <Option value="poster" checked={choice === 'poster'} onChange={onChoice} tone="brand"
+            icon={Calendar} color="#0F766E" title="Scheduled poster"
+            sub="Posts a message to the channels and people you choose, on the days and time you set. It doesn’t listen or reply." />
         </fieldset>
         <fieldset className="bm-group">
           <legend>From scratch</legend>
           <Option value="scratch" checked={choice === 'scratch'} onChange={onChoice} tone="plain"
-            icon={NotebookCheck} title="Pick features" sub="Choose what it can do, one ability at a time" />
+            icon={NotebookCheck} title="Pick features" sub="A bot that answers: choose what it can do, one ability at a time" />
         </fieldset>
       </div>
       <div className="bm-page-foot">

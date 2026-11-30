@@ -4,8 +4,9 @@ import { BackButton, ChoosePage, CREATE_CSS } from './CreatePages.jsx'
 import {
   ABILITIES, CONFIG_TOKEN_PAGE, FIRST_KEY, PRESETS, SCRATCH_ABILITIES, SlackProblem,
   buildManifest, createApp, deleteApp, designFromManifest, designProblems,
-  emptyDesign, updateApp, validateManifest, withRunnerScopes,
+  emptyDesign, emptyPoster, posterManifest, posterProblems, updateApp, validateManifest, withRunnerScopes,
 } from './slack.js'
+import { POSTER_CSS, PosterFields, PosterRun, TargetPicker, describeSchedule } from './Poster.jsx'
 import { BOTS_CSS, BotList, BotPage } from './Bots.jsx'
 import { EVENTS_CSS, EventPickers } from './Events.jsx'
 import { BotRun, RUN_CSS } from './BotRun.jsx'
@@ -84,6 +85,8 @@ const CSS = `
   .bm-toggle-title { display: block; font-size: 14px; font-weight: 600; }
   .bm-toggle-why { display: block; font-size: 12.5px; color: var(--muted); line-height: 1.4; margin-top: 2px; }
   .bm-hint { font-size: 12.5px; color: var(--muted); line-height: 1.45; margin: 6px 0 0; }
+  .bm-missing { font-size: 13px; margin: 0 0 4px; }
+  .bm-missing ul { margin: 4px 0 0; padding-left: 18px; }
   .bm-preview { display: flex; flex-direction: column; gap: 14px; }
   .bm-avatar { border-radius: 9px; flex: none; color: #fff; font-weight: 700; display: grid; place-items: center; }
   .bm-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: var(--surface-2);
@@ -100,6 +103,7 @@ const CSS = `
   ${WORKSPACES_CSS}
   ${EVENTS_CSS}
   ${RUN_CSS}
+  ${POSTER_CSS}
   .bm-tabs { display: flex; gap: 2px; padding: 3px; border-radius: 12px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); align-self: flex-start; max-width: 100%; }
   .bm-tab { min-height: 44px; padding: 0 18px; border: 0; border-radius: 9px; background: transparent; color: var(--muted);
     font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; transition: background .15s, color .15s; }
@@ -112,7 +116,30 @@ const CSS = `
   .bm-panel:focus-visible { outline: none; }
   @media (prefers-reduced-motion: reduce) { .bm-tab { transition: none; } }
   @media (max-width: 520px) { .bm-tabs { align-self: stretch; } .bm-tab { flex: 1; justify-content: center; padding: 0 10px; } }
+  /* A greyed button gets no pointer events, so its wrapper carries the hover tip. */
+  .bm-why { position: relative; display: inline-flex; }
+  .bm-tip { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 5; width: max-content; max-width: 280px;
+    padding: 8px 10px; border-radius: 10px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+    box-shadow: 0 6px 20px rgb(0 0 0 / .25); font-size: 13px; line-height: 1.4; text-align: left;
+    opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .12s ease; }
+  .bm-tip ul { margin: 4px 0 0; padding-left: 18px; }
+  .bm-why:hover .bm-tip { opacity: 1; visibility: visible; }
+  @media (prefers-reduced-motion: reduce) { .bm-tip { transition: none; } }
 `
+
+// Wraps a button that may be greyed out; while `reasons` is non-empty,
+// hovering it shows why. Touch screens rely on the visible list instead.
+function WhyDisabled({ reasons, children }) {
+  if (!reasons.length) return children
+  return (
+    <span className="bm-why">
+      {children}
+      <span className="bm-tip" aria-hidden="true">
+        {reasons.length === 1 ? reasons[0] : <>Still missing:<ul>{reasons.map((r) => <li key={r}>{r}</li>)}</ul></>}
+      </span>
+    </span>
+  )
+}
 
 const smooth = () => (window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth')
 
@@ -181,8 +208,8 @@ function Toast({ toast, onClose, onHold }) {
 }
 
 const TABS = [
-  { id: 'bots', label: 'Your bots' },
-  { id: 'create', label: 'Create new bot' },
+  { id: 'bots', label: 'Your apps' },
+  { id: 'create', label: 'Create new app' },
 ]
 
 export default function App({ token }) {
@@ -204,6 +231,7 @@ export default function App({ token }) {
   const [editing, setEditing] = useState(null) // appId
   const [editDraft, setEditDraft] = useState(emptyDesign)
   const [busy, setBusy] = useState(null) // 'check' | 'create' | 'save' | appId
+  const [why, setWhy] = useState(false) // a press on a poster's button that isn't ready yet: list what's missing
   const tabRefs = useRef({})
   const topRef = useRef(null)
   const navRef = useRef(null)
@@ -213,6 +241,8 @@ export default function App({ token }) {
     if (problem.key && problem.kind === 'token') workspaces.markToken(problem.key, false)
     if (problem.key && problem.kind === 'vault') workspaces.markOff(problem.key)
     setNotice({ kind: problem.kind, message: problem.message, details: problem.details, key: problem.key })
+    // The problem shows above the tabs; bring it into view from a long form.
+    requestAnimationFrame(() => topRef.current?.scrollIntoView({ behavior: smooth(), block: 'start' }))
   }, [workspaces.markToken, workspaces.markOff])
 
   const saveBots = useCallback(async (next) => {
@@ -293,11 +323,13 @@ export default function App({ token }) {
       await validateManifest(token, key, made)
       const result = await createApp(token, key, made)
       workspaces.markToken(key, true)
-      await saveBots([{ appId: result.app_id, workspaceKey: key, createdAt: Date.now(), manifest: made, checks: {} }, ...bots])
+      const entry = { appId: result.app_id, workspaceKey: key, createdAt: Date.now(), manifest: made, checks: {} }
+      if (draft.kind === 'poster') Object.assign(entry, { kind: 'poster', poster: { ...draft.poster, since: Date.now() } })
+      await saveBots([entry, ...bots])
       setCreateStep('choose'); setDraft(emptyDesign())
       goTo('bots')
       openPage(result.app_id)
-      showToast(`${made.display_information.name} now exists in ${nameOf(key)}. Finish its steps below to switch it on.`)
+      showToast(`${made.display_information.name} now exists in ${nameOf(key)}. ${draft.kind === 'poster' ? 'Install it, then pick where it posts.' : 'Finish its steps below to switch it on.'}`)
     } catch (err) { fail(err) }
     setBusy(null)
   }
@@ -305,7 +337,9 @@ export default function App({ token }) {
   function startFrom(start) {
     setNotice(null)
     const preset = PRESETS.find((p) => p.id === start)
-    setDraft({ ...emptyDesign(), abilities: [...(preset ? preset.abilities : SCRATCH_ABILITIES)] })
+    setWhy(false)
+    if (start === 'poster') setDraft({ ...emptyDesign(), color: '#0F766E', abilities: [], kind: 'poster', poster: emptyPoster() })
+    else setDraft({ ...emptyDesign(), abilities: [...(preset ? preset.abilities : SCRATCH_ABILITIES)] })
     setCreateStep('design')
   }
 
@@ -317,7 +351,7 @@ export default function App({ token }) {
   }
 
   // Sends a changed manifest to Slack; new permissions mean a reinstall.
-  async function pushManifest(bot, made) {
+  async function pushManifest(bot, made, extra = {}) {
     const key = botKey(bot)
     if (!(await ready(key))) return false
     setBusy('save'); setNotice(null)
@@ -326,7 +360,7 @@ export default function App({ token }) {
       const result = await updateApp(token, key, bot.appId, made)
       const reinstall = !!result.permissions_updated
       await saveBots(bots.map((b) => (b.appId === bot.appId
-        ? { ...b, manifest: made, needsReinstall: reinstall || b.needsReinstall, checks: reinstall ? { ...b.checks, installed: false } : b.checks }
+        ? { ...b, ...extra, manifest: made, needsReinstall: reinstall || b.needsReinstall, checks: reinstall ? { ...b.checks, installed: false } : b.checks }
         : b)))
       showToast(reinstall ? 'Saved. Its permissions changed, so reinstall it in Slack (step 1).' : 'Saved in Slack.')
       return true
@@ -334,13 +368,50 @@ export default function App({ token }) {
   }
 
   async function save(made) {
+    if (editingBot.kind === 'poster') return savePosterEdit(made)
     if (await pushManifest(editingBot, made)) setEditing(null)
+  }
+
+  // A poster's schedule restarts from now when its days, time or pause change,
+  // so a time that already passed today never fires late.
+  const withSince = (before, next) => {
+    const moved = ['enabled', 'repeat', 'time', 'every', 'unit', 'tz'].some((k) => before?.[k] !== next[k])
+      || (before?.days || []).join() !== next.days.join()
+      || JSON.stringify(before?.window || null) !== JSON.stringify(next.window || null)
+    return moved ? { ...next, since: Date.now() } : { ...next, since: before?.since || Date.now() }
+  }
+
+  // Only a new name or colour goes to Slack; message, schedule and places
+  // are this app's own, so they save even while the configuration token is out.
+  async function savePosterEdit(made) {
+    const bot = editingBot
+    const poster = withSince(bot.poster, editDraft.poster)
+    if (JSON.stringify(made) !== JSON.stringify(bot.manifest)) {
+      if (await pushManifest(bot, made, { poster })) setEditing(null)
+      return
+    }
+    await saveBots(bots.map((b) => (b.appId === bot.appId ? { ...b, poster } : b)))
+    setEditing(null)
+    showToast('Saved.')
+  }
+
+  async function savePoster(bot, next, reason) {
+    const poster = withSince(bot.poster, next)
+    await saveBots(bots.map((b) => (b.appId === bot.appId ? { ...b, poster } : b)))
+    const name = designFromManifest(bot.manifest).name
+    showToast(reason === 'now' ? `${name} posts within a minute.`
+      : !bot.poster.targets.length && poster.targets.length ? `Scheduled: ${describeSchedule(poster)}.`
+        : poster.enabled !== bot.poster.enabled ? (poster.enabled ? `${name} is back on its schedule.` : `Paused. ${name} won’t post until you resume it.`)
+          : 'Saved.')
   }
 
   const addRunnerScopes = (bot) => pushManifest(bot, withRunnerScopes(bot.manifest))
 
   function edit(bot) {
-    setEditing(bot.appId); setEditDraft(designFromManifest(bot.manifest)); setNotice(null)
+    setWhy(false)
+    const design = designFromManifest(bot.manifest)
+    setEditing(bot.appId); setNotice(null)
+    setEditDraft(bot.kind === 'poster' ? { ...design, kind: 'poster', poster: { ...emptyPoster(), ...bot.poster } } : design)
     toTop()
   }
 
@@ -373,12 +444,119 @@ export default function App({ token }) {
   }
 
   // The designer, used for a new bot (Create tab) and for editing (Your bots).
-  function renderDesigner({ design, setDesign, base, mode }) {
+  function renderDesigner(args) {
+    return args.design.kind === 'poster' ? renderPosterDesigner(args) : renderBotDesigner(args)
+  }
+
+  // A poster's designer: its name, what it posts and when; where it posts
+  // once Slack can list channels (after it is installed).
+  function renderPosterDesigner({ design, setDesign, base, mode }) {
+    const made = posterManifest(design, base)
+    const problems = posterProblems(design)
+    const wsKey = mode === 'edit' ? botKey(editingBot) : draftWs
+    const wsHealth = health(wsKey)
+    // The buttons stay pressable: a press that can't go ahead says exactly
+    // what is still missing, beside the button, instead of a silent grey one.
+    const blockers = [
+      ...(mode === 'new' && !wsKey ? ['Pick a workspace.'] : []),
+      ...(mode === 'new' && wsHealth === 'checking' ? ['Still checking the workspace with Slack. Try again in a moment.'] : []),
+      ...problems,
+    ]
+    const press = (go) => () => { if (blockers.length) { setWhy(true); return } setWhy(false); go() }
+    const canAct = !busy
+    const patch = (fields) => setDesign((d) => ({ ...d, ...fields }))
+    const setPoster = (poster) => setDesign((d) => ({ ...d, poster }))
+    return (
+      <section className="bm-card" aria-labelledby="bm-design">
+        <div className="bm-page-head">
+          {mode === 'new'
+            ? <BackButton onClick={() => setCreateStep('choose')} label="Back to the start options" />
+            : <BackButton onClick={() => setEditing(null)} label="Back to the poster" />}
+          <h2 id="bm-design">{mode === 'edit' ? `Edit ${designFromManifest(base).name}` : 'Create a scheduled poster'}</h2>
+        </div>
+        <p className="bm-card-sub" style={{ marginTop: -16 }}>{mode === 'edit'
+          ? 'Message, days, time and places save here at once. A new name also goes to Slack.'
+          : 'A Slack app that posts your message on a schedule. It never listens or replies, so it needs just one token from Slack.'}</p>
+        <div className="bm-design">
+          <div>
+            <label className="bm-field">
+              <span className="bm-label">App name<span className="bm-req" aria-hidden="true"> *</span></span>
+              <input className="bm-input" value={design.name} onChange={(e) => patch({ name: e.target.value })}
+                placeholder="e.g. Standup reminder" maxLength={35} autoComplete="off" enterKeyHint="next" required aria-required="true" />
+            </label>
+            {mode === 'new'
+              ? <WorkspacePicker workspaces={workspaces} value={draftWs} onChange={setDraftWs} usedKeys={bots.map(botKey)} />
+              : (
+                <div className="bm-field">
+                  <span className="bm-label">Workspace</span>
+                  <span style={{ fontSize: 15 }}>{nameOf(wsKey)}</span>
+                </div>
+              )}
+            <PosterFields poster={design.poster} onChange={setPoster} token={token} name={design.name} />
+            <div className="bm-field">
+              <span className="bm-label">Where it posts</span>
+              {mode === 'edit'
+                ? <TargetPicker token={token} appId={editingBot.appId} name={design.name || 'it'} value={design.poster.targets}
+                    onChange={(targets) => setPoster({ ...design.poster, targets })} />
+                : <p className="bm-hint" style={{ marginTop: 0 }}>Right after it’s created and installed in Slack, you pick its channels and people. Slack only shows them to an installed app.</p>}
+            </div>
+          </div>
+          <aside className="bm-preview">
+            {why && blockers.length > 0 ? (
+              <div className="bm-alert warn" role="alert" id="bm-missing">
+                <span className="bm-alert-icon"><Warning width={18} height={18} /></span>
+                <div style={{ flex: 1 }}>Almost there. Still missing:<ul>{blockers.map((b) => <li key={b}>{b}</li>)}</ul></div>
+              </div>
+            ) : mode === 'new' && blockers.length > 0 && (
+              // Create stays off until everything required is filled; this
+              // says what, so a greyed button is never a mystery.
+              <div className="bm-hint bm-missing" id="bm-missing" role="note">
+                To create it, fill in:<ul>{blockers.map((b) => <li key={b}>{b}</li>)}</ul>
+              </div>
+            )}
+            {mode === 'new' && (wsHealth === 'off' || wsHealth === 'waiting') && <p className="bm-hint">Pressing Create first asks you to connect {nameOf(wsKey)}.</p>}
+            <div className="bm-actions">
+              {mode === 'edit' ? (
+                <>
+                  <button type="button" className="bm-btn" onClick={press(() => save(made))} disabled={!canAct}>
+                    {busy === 'save' ? <Reload width={18} height={18} className="bm-spin" /> : <CheckCircleFilled width={18} height={18} />}
+                    {busy === 'save' ? 'Saving…' : 'Save'}
+                  </button>
+                  <button type="button" className="bm-btn outline" onClick={() => setEditing(null)}>Cancel</button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="bm-btn outline" onClick={press(() => check(made, wsKey))} disabled={!canAct}>
+                    {busy === 'check' ? 'Checking…' : 'Check with Slack'}
+                  </button>
+                  <WhyDisabled reasons={busy ? [] : blockers}>
+                    <button type="button" className="bm-btn" onClick={() => createDesigned(made)} disabled={!canAct || blockers.length > 0}
+                      aria-describedby={blockers.length ? 'bm-missing' : undefined}>
+                      {busy === 'create' ? <Reload width={18} height={18} className="bm-spin" /> : <Plus width={18} height={18} />}
+                      {busy === 'create' ? 'Creating…' : 'Create in Slack'}
+                    </button>
+                  </WhyDisabled>
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
+      </section>
+    )
+  }
+
+  function renderBotDesigner({ design, setDesign, base, mode }) {
     const made = buildManifest(design, base)
     const problems = designProblems(design)
     const wsKey = mode === 'edit' ? botKey(editingBot) : draftWs
     const wsHealth = health(wsKey)
     const canAct = !!wsKey && wsHealth !== 'checking' && !problems.length && !busy
+    // Why the buttons are greyed out, for their hover tip.
+    const reasons = busy ? [] : [
+      ...(!wsKey ? ['Pick a workspace.'] : []),
+      ...(wsKey && wsHealth === 'checking' ? ['Still checking the workspace with Slack. Try again in a moment.'] : []),
+      ...problems,
+    ]
     const patch = (fields) => setDesign((d) => ({ ...d, ...fields }))
     const toggleAbility = (id) => setDesign((d) => ({
       ...d, abilities: d.abilities.includes(id) ? d.abilities.filter((a) => a !== id) : [...d.abilities, id],
@@ -430,21 +608,27 @@ export default function App({ token }) {
             <div className="bm-actions">
               {mode === 'edit' ? (
                 <>
-                  <button type="button" className="bm-btn" onClick={() => save(made)} disabled={!canAct}>
-                    {busy === 'save' ? <Reload width={18} height={18} className="bm-spin" /> : <CheckCircleFilled width={18} height={18} />}
-                    {busy === 'save' ? 'Saving…' : 'Save to Slack'}
-                  </button>
+                  <WhyDisabled reasons={reasons}>
+                    <button type="button" className="bm-btn" onClick={() => save(made)} disabled={!canAct}>
+                      {busy === 'save' ? <Reload width={18} height={18} className="bm-spin" /> : <CheckCircleFilled width={18} height={18} />}
+                      {busy === 'save' ? 'Saving…' : 'Save to Slack'}
+                    </button>
+                  </WhyDisabled>
                   <button type="button" className="bm-btn outline" onClick={() => setEditing(null)}>Cancel</button>
                 </>
               ) : (
                 <>
-                  <button type="button" className="bm-btn outline" onClick={() => check(made, wsKey)} disabled={!canAct}>
-                    {busy === 'check' ? 'Checking…' : 'Check with Slack'}
-                  </button>
-                  <button type="button" className="bm-btn" onClick={() => createDesigned(made)} disabled={!canAct}>
-                    {busy === 'create' ? <Reload width={18} height={18} className="bm-spin" /> : <Plus width={18} height={18} />}
-                    {busy === 'create' ? 'Creating…' : 'Create bot in Slack'}
-                  </button>
+                  <WhyDisabled reasons={reasons}>
+                    <button type="button" className="bm-btn outline" onClick={() => check(made, wsKey)} disabled={!canAct}>
+                      {busy === 'check' ? 'Checking…' : 'Check with Slack'}
+                    </button>
+                  </WhyDisabled>
+                  <WhyDisabled reasons={reasons}>
+                    <button type="button" className="bm-btn" onClick={() => createDesigned(made)} disabled={!canAct}>
+                      {busy === 'create' ? <Reload width={18} height={18} className="bm-spin" /> : <Plus width={18} height={18} />}
+                      {busy === 'create' ? 'Creating…' : 'Create bot in Slack'}
+                    </button>
+                  </WhyDisabled>
                 </>
               )}
             </div>
@@ -473,7 +657,7 @@ export default function App({ token }) {
           <span className="bm-hero-mark"><Sparkles width={24} height={24} /></span>
           <div>
             <h1>Slack Bot Maker</h1>
-            <p>Design a Slack bot here, and it’s created in your workspace in one step.</p>
+            <p>Design a Slack bot or scheduled poster here, and it’s created in your workspace in one step.</p>
           </div>
           <span className={`bm-status ${status.tone}`} role="status"><span className="bm-dot" />{status.text}</span>
         </header>
@@ -524,18 +708,20 @@ export default function App({ token }) {
             <BotPage bot={openBot} busyId={typeof busy === 'string' && busy.startsWith('A') ? busy : null}
               workspaceOf={(bot) => nameOf(botKey(bot))}
               onBack={closePage} onEdit={edit} onDelete={remove} onStop={(bot) => setRun(bot.appId, false)}>
-              <BotRun token={token} bot={openBot} onRunChange={setRun} onAddRunnerScopes={addRunnerScopes} busy={!!busy} onTokensChecked={tokensChecked} onReinstalled={reinstalled} />
+              {openBot.kind === 'poster'
+                ? <PosterRun token={token} bot={openBot} busy={!!busy} onSavePoster={savePoster} onInstalled={reinstalled} />
+                : <BotRun token={token} bot={openBot} onRunChange={setRun} onAddRunnerScopes={addRunnerScopes} busy={!!busy} onTokensChecked={tokensChecked} onReinstalled={reinstalled} />}
             </BotPage>
           )}
           {tab === 'bots' && !editingBot && !openBot && (
               <section className="bm-card" aria-labelledby="bm-bots">
-                <h2 id="bm-bots" style={{ marginBottom: 14 }}>Your bots</h2>
+                <h2 id="bm-bots" style={{ marginBottom: 14 }}>Your apps</h2>
                 <BotList bots={bots} workspaceOf={wsList.length > 1 ? (bot) => nameOf(botKey(bot)) : null}
                   onOpen={(bot) => openPage(bot.appId)} />
                 {!bots.length && (
                   <div className="bm-row" style={{ marginTop: 16 }}>
                     <button type="button" className="bm-btn" onClick={() => goTo('create')}>
-                      <Plus width={18} height={18} />Create your first bot
+                      <Plus width={18} height={18} />Create your first app
                     </button>
                   </div>
                 )}

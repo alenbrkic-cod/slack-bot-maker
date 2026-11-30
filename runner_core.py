@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, time as clock, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 # One Slack markdown block payload holds at most 12,000 characters in total.
 SLACK_MARKDOWN_LIMIT = 11_500
@@ -270,3 +272,153 @@ def fallback_text(markdown: str) -> str:
   """Plain notification text Slack shows where blocks are not rendered."""
   line = re.sub(r"[*_`#>\[\]]", "", markdown.strip().splitlines()[0] if markdown.strip() else "")
   return (line[:150] + "…") if len(line) > 150 else (line or "Möbius replied")
+
+
+# --- scheduled posters ---------------------------------------------------------
+# A poster posts one message on chosen weekdays, in the owner's time zone:
+# once at a set time, or repeating every N minutes or hours (optionally only
+# between two times). Its settings live under ``poster`` in bots.json:
+#   {"enabled", "mode": "text"|"agent", "text", "prompt", "days": [1..7],
+#    "repeat": "days"|"interval", "time": "HH:MM", "every": N,
+#    "unit": "minutes"|"hours", "window": {"on", "from", "to"}, "tz",
+#    "targets": [{"id", "name", "type"}], "since": ms, "postNowAt": ms}
+
+POSTER_CATCH_UP_SECONDS = 30 * 60   # a moment missed by more than this is skipped
+POST_NOW_SECONDS = 10 * 60          # a Post now press older than this is dropped
+POSTER_SKIP = "SKIP:"
+
+
+def _zone(name) -> timezone | ZoneInfo:
+  try:
+    return ZoneInfo(str(name or "UTC"))
+  except Exception:  # noqa: BLE001 - unknown or malformed zone name
+    return timezone.utc
+
+
+MIN_INTERVAL_MINUTES = 5
+
+
+def _minutes(text) -> int | None:
+  try:
+    hh, mm = (int(x) for x in str(text or "").split(":"))
+  except ValueError:
+    return None
+  return hh * 60 + mm if 0 <= hh < 24 and 0 <= mm < 60 else None
+
+
+def day_moments(poster: dict) -> list[int]:
+  """Minutes after midnight a poster posts at on each chosen day.
+
+  "days" posts once at ``time``. "interval" posts every ``every`` minutes or
+  hours, counted from the start of its hours (``window``) or from midnight,
+  so every 10 minutes lands on :00, :10, :20… Empty when invalid."""
+  if poster.get("repeat") != "interval":
+    t = _minutes(poster.get("time"))
+    return [] if t is None else [t]
+  try:
+    step = int(poster.get("every")) * (60 if poster.get("unit") != "minutes" else 1)
+  except (TypeError, ValueError):
+    return []
+  if not MIN_INTERVAL_MINUTES <= step <= 24 * 60:
+    return []
+  window = poster.get("window") or {}
+  if window.get("on"):
+    start, end = _minutes(window.get("from")), _minutes(window.get("to"))
+    if start is None or end is None or end < start:
+      return []
+  else:
+    start, end = 0, 24 * 60 - 1
+  return list(range(start, end + 1, step))
+
+
+def latest_slot(poster: dict, now: float) -> float | None:
+  """Unix time of the newest scheduled moment at or before ``now``, or None
+  when the schedule has no valid day or time."""
+  days = set()
+  for d in poster.get("days") or []:
+    try:
+      if 1 <= int(d) <= 7:
+        days.add(int(d))
+    except (TypeError, ValueError):
+      pass
+  moments = day_moments(poster)
+  if not days or not moments:
+    return None
+  tz = _zone(poster.get("tz"))
+  local = datetime.fromtimestamp(now, tz)
+  for back in range(8):
+    day = local.date() - timedelta(days=back)
+    if day.isoweekday() not in days:
+      continue
+    for minute in reversed(moments):
+      slot = datetime.combine(day, clock(minute // 60, minute % 60), tz).timestamp()
+      if slot <= now:
+        return slot
+  return None
+
+
+def poster_due(poster: dict, now: float, done: dict) -> tuple[str, float] | None:
+  """What a poster owes at ``now``: ("now", ms) for an unhandled Post now,
+  ("schedule", slot) for a scheduled moment not yet posted, or None.
+
+  ``done`` holds what was already handled: {"slot": seconds, "now_ms": ms}.
+  A moment from before the schedule was last set (``since``) never fires, so
+  changing the time to one already passed today waits for the next one."""
+  if not isinstance(poster, dict) or not poster.get("targets"):
+    return None
+  try:
+    pressed = int(poster.get("postNowAt") or 0)
+  except (TypeError, ValueError):
+    pressed = 0
+  if pressed > int(done.get("now_ms") or 0) and now - pressed / 1000 < POST_NOW_SECONDS:
+    return ("now", pressed)
+  if not poster.get("enabled", True):
+    return None
+  slot = latest_slot(poster, now)
+  if slot is None:
+    return None
+  since = float(poster.get("since") or 0) / 1000
+  if slot < since or slot <= float(done.get("slot") or 0) or now - slot > POSTER_CATCH_UP_SECONDS:
+    return None
+  return ("schedule", slot)
+
+
+def target_label(target: dict) -> str:
+  name = str(target.get("name") or target.get("id") or "?")
+  return f"#{name}" if target.get("type") == "channel" else name
+
+
+_POST_PROBLEMS = {
+  "not_in_channel": "it isn't in that channel; invite it there",
+  "channel_not_found": "channel not found; a private channel needs it invited",
+  "is_archived": "the channel is archived",
+  "restricted_action": "only some people may post in that channel",
+  "missing_scope": "it needs to be installed again for new permissions",
+  "ratelimited": "Slack asked it to slow down",
+  "user_not_found": "that person isn't in the workspace any more",
+  "user_disabled": "that person's account is deactivated",
+  "cannot_dm_bot": "that's a bot, which can't get direct messages",
+  "msg_too_long": "the message is too long for Slack",
+}
+
+
+def post_problem(error: str) -> str:
+  """A plain reason for one failed Slack post, from the SlackError text."""
+  code = error.rsplit(": ", 1)[-1].strip()
+  return _POST_PROBLEMS.get(code, f"Slack said {code}")
+
+
+def poster_system_prompt(name: str) -> str:
+  return (
+    f"You write the message that the Slack app \"{name}\" posts automatically on a schedule "
+    "for the Möbius owner. Do any research the instructions need, then end your turn with only "
+    "the message itself, in Markdown: no preamble, no notes to the owner, no sign-off unless asked. "
+    "Your final text is posted to Slack exactly as written, and nobody in Slack can reply to you. "
+    f"If the message can't or shouldn't be written this time, answer with \"{POSTER_SKIP}\" "
+    "followed by the reason, and nothing is posted."
+  )
+
+
+def poster_request(prompt: str, targets: list, when: str) -> str:
+  places = ", ".join(target_label(t) for t in targets) or "Slack"
+  return f"Write the post for {when}. It goes to {places}.\n\nThe owner's instructions:\n\n{prompt.strip()}"
